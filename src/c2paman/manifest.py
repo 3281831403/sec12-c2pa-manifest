@@ -56,8 +56,15 @@ def _label(value):
 
 
 def canonical_manifest(document):
-    """Serialize the signed part of a manifest into canonical bytes."""
-    return json.dumps(document, ensure_ascii=True).encode("ascii")
+    """Serialize a document into canonical bytes.
+
+    Canonical form uses lexicographically sorted object keys and no
+    whitespace around separators, so equivalent documents always produce
+    identical bytes regardless of key insertion order.
+    """
+    return json.dumps(
+        document, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
 
 
 def profile(policy=DEFAULT_POLICY):
@@ -138,21 +145,23 @@ def parse_manifest(document):
     claim = _parse_claim(document["claim"])
     assertions = _parse_assertions(document["assertions"])
     ingredients = _parse_ingredients(document["ingredients"])
-    ordered = sorted(assertions, key=lambda item: item["label"])
+    # Digests are taken over entries ordered by their stable key so that
+    # the authoring order of assertions/ingredients cannot change the
+    # signed canonical digest.
+    ordered_assertions = sorted(assertions, key=lambda item: item["label"])
+    ordered_ingredients = sorted(ingredients, key=lambda item: item["title"])
     payload = {
         "claim": claim,
-        "assertions": hashlib.sha256(canonical_manifest(assertions)).hexdigest(),
-        "ingredients": hashlib.sha256(
-            canonical_manifest(sorted(ingredients, key=lambda item: item["title"]))
-        ).hexdigest(),
+        "assertions": hashlib.sha256(canonical_manifest(ordered_assertions)).hexdigest(),
+        "ingredients": hashlib.sha256(canonical_manifest(ordered_ingredients)).hexdigest(),
     }
     return {
         "state": "parsed",
         "stage": "manifest",
         "stages": list(STAGES[:1]),
         "claim": claim,
-        "assertions": ordered,
-        "ingredients": sorted(ingredients, key=lambda item: item["title"]),
+        "assertions": ordered_assertions,
+        "ingredients": ordered_ingredients,
         "payload": payload,
         "signature": _parse_signature(document["signature"]),
         "asset": "",
@@ -165,9 +174,14 @@ def check_claim(state):
         return state
     claim = state["claim"]
     instance = claim["instance"]
-    if len(instance) != MAX_INSTANCE:
+    # The instance id is exactly the fixed prefix followed by 32 lowercase
+    # hex characters, i.e. 40 characters in total. A wrong prefix, an
+    # uppercase hex letter or any length deviation is refused here.
+    if not instance.startswith(INSTANCE_PREFIX) or len(instance) != MAX_INSTANCE:
         raise ValueError(ERROR)
     _hexid(instance[len(INSTANCE_PREFIX):], 32)
+    if claim["action"] not in ACTIONS:
+        raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "claimed"
     out["stage"] = "claim"
@@ -180,22 +194,26 @@ def check_assertions(state):
     if state.get("state") != "claimed":
         return state
     labels = []
-    for entry in state["assertions"]:
-        label = entry["label"]
-        labels.append(label)
     binding = None
     for entry in state["assertions"]:
-        if entry["label"] != BINDING_LABEL:
-            continue
-        data = entry["data"]
-        if set(data) != {"alg", "digest"} or data["alg"] not in HASH_ALGS:
+        label = entry["label"]
+        if label in labels:
             raise ValueError(ERROR)
-        binding = _hexid(data["digest"], 64)
+        labels.append(label)
+        if label == BINDING_LABEL:
+            data = entry["data"]
+            if set(data) != {"alg", "digest"} or data["alg"] not in HASH_ALGS:
+                raise ValueError(ERROR)
+            binding = _hexid(data["digest"], 64)
     titles = []
     for entry in state["ingredients"]:
-        if entry["title"] in titles:
+        title = entry["title"]
+        if title in titles:
             raise ValueError(ERROR)
-        titles.append(entry["title"])
+        titles.append(title)
+        if entry["relationship"] not in RELATIONSHIPS:
+            raise ValueError(ERROR)
+        _hexid(entry["digest"], 64)
     out = dict(state)
     out["labels"] = labels
     out["binding"] = binding
@@ -210,11 +228,15 @@ def verify_binding(state, asset):
     if state.get("state") != "checked":
         return state
     if not isinstance(asset, bytes) or not asset:
+        # Empty material (or non-bytes material) can never match a digest.
         raise ValueError(ERROR)
-    if state.get("binding") is None:
-        return state
+    binding = state.get("binding")
+    if binding is None:
+        # The fixed-label hard binding assertion is mandatory and its absence
+        # is refused at the binding stage rather than deferred to policy.
+        raise ValueError(ERROR)
     digest = hashlib.sha256(asset).hexdigest()
-    if not hmac.compare_digest(digest, state["binding"]):
+    if not hmac.compare_digest(digest, binding):
         raise ValueError(ERROR)
     out = dict(state)
     out["asset"] = digest
@@ -238,10 +260,13 @@ def verify_signature(state, key):
         return state
     if not isinstance(key, str) or not key.isascii():
         raise ValueError(ERROR)
+    signature = _proof(state["signature"]["sig"])
     expected = hmac.new(
         key.encode("ascii"), canonical_manifest(state["payload"]), hashlib.sha256
     ).hexdigest()
-    if not hmac.compare_digest(expected[:32], _proof(state["signature"]["sig"])[:32]):
+    # Compare all 64 hex characters; the comparison is case-sensitive and
+    # constant-time. The signature was already constrained to lowercase hex.
+    if not hmac.compare_digest(expected, signature):
         raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "signed"
@@ -256,9 +281,13 @@ def judge_policy(state, policy=DEFAULT_POLICY, now=0):
         raise ValueError(ERROR)
     if state.get("state") != "signed":
         return state
-    if now >= state["claim"]["not_after"]:
+    # The expiry instant itself is still valid; only a time strictly beyond
+    # not_after (even one unit past it) is refused.
+    if now > state["claim"]["not_after"]:
         raise ValueError(ERROR)
     if policy == "strict":
+        if state["claim"]["action"] == "c2pa.edited" and len(state.get("ingredients", ())) < 1:
+            raise ValueError(ERROR)
         if state.get("binding") is None:
             raise ValueError(ERROR)
     out = dict(state)
